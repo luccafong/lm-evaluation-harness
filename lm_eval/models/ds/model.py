@@ -880,7 +880,7 @@ class Transformer(nn.Module):
             state_dict["head.weight"] = state_dict["head.weight"].to(torch.float32)
         return super().load_state_dict(state_dict, strict=strict)
     @torch.inference_mode()
-    def forward(self, tokens: torch.Tensor, start_pos: int = 0):
+    def forward(self, tokens: torch.Tensor, start_pos: int = 0, return_prompt_logits: bool = False):
         """
         Forward pass for the Transformer model.
 
@@ -898,7 +898,10 @@ class Transformer(nn.Module):
         for layer in self.layers:
             h, residual = layer(h, residual, start_pos, freqs_cis, mask)
         h, _ = self.norm(h, residual)
-        logits = self.head(h[:, -1].float())
+        if return_prompt_logits:
+            logits = self.head(h.float())
+        else:
+            logits = self.head(h[:, -1].float())
         if world_size > 1:
             all_logits = [torch.empty_like(logits) for _ in range(world_size)]
             dist.all_gather(all_logits, logits)

@@ -18,6 +18,10 @@ from lm_eval.api.instance import Instance
 from lm_eval.models.utils import Collator, handle_stop_sequences, postprocess_generated_text
 from .ds.model import ModelArgs, Transformer
 
+from lm_eval.utils import (
+    get_rolling_token_windows,
+    make_disjoint_window,
+)
 eval_logger = logging.getLogger(__name__)
 
 def sample(logits, temperature: float = 1.0):
@@ -76,13 +80,6 @@ class DeepseekLM(TemplateLM):
         self.max_gen_toks = kwargs.get("max_gen_toks", 256)
         self.device = torch.cuda.current_device()
 
-    def loglikelihood(self, requests, disable_tqdm: bool = False):
-        res = []
-
-        for _ in tqdm(requests, disable=disable_tqdm):
-            res.append((-random.random(), False))
-
-        return res
     @property
     def eot_token_id(self):
         # we use EOT because end of *text* is more accurate for what we're doing than end of *sentence*
@@ -299,8 +296,7 @@ class DeepseekLM(TemplateLM):
 
                 inputs.append(inp)
                 ctxlens.append(ctxlen)
-
-            outputs = self._model_generate(requests=inputs, generate=False, max_gen_toks=max_gen_toks, temperature=kwargs.get("temperature", 0.0))
+            _, outputs = self._model_generate(requests=inputs, generate=False)
 
             for output, ctxlen, (cache_key, _, _), inp in zip(
                 outputs, ctxlens, chunk, inputs
@@ -323,12 +319,71 @@ class DeepseekLM(TemplateLM):
         return re_ord.get_original(res)
 
     def loglikelihood_rolling(self, requests, disable_tqdm: bool = False):
-        res = []
+        adaptive_batch_size = None
+        if self.batch_size == "auto":
+            adaptive_batch_size = len(requests)
 
-        for _ in tqdm(requests, disable=disable_tqdm):
-            res.append(-random.random())
+        # First, collect all windows from all requests
+        all_windows = []  # List of (request_idx, window) tuples
+        request_window_counts = []  # Track number of windows per request
 
-        return res
+        for req_idx, (string,) in enumerate(
+            tqdm(
+                [req.args for req in requests],
+                disable=(disable_tqdm or (self.rank != 0)),
+            )
+        ):
+            rolling_token_windows: List[Tuple[List[int], List[int]]] = list(
+                map(
+                    make_disjoint_window,
+                    get_rolling_token_windows(
+                        token_list=self.tok_encode(string),
+                        prefix_token=self.prefix_token_id,
+                        # max_seq_len - (1 for context)
+                        max_seq_len=self.max_length - 1,
+                        context_len=1,
+                    ),
+                )
+            )
+
+            # TODO: Right now, we pass single EOT token to the Encoder and the full context to the decoder, in seq2seq case
+            windows = [(None,) + x for x in rolling_token_windows]
+
+            # Store windows with their request index
+            all_windows.extend((req_idx, window) for window in windows)
+            request_window_counts.append(len(windows))
+
+        all_nlls = []
+        batch_size = adaptive_batch_size or int(self.batch_size)
+        for i in range(0, len(all_windows), batch_size):
+            batch = all_windows[i : i + batch_size]
+            # Extract just the windows for processing, keeping track of request indices
+            batch_indices, batch_windows = zip(*batch)
+
+            batch_nlls = self._loglikelihood_tokens(
+                requests=batch_windows,
+                disable_tqdm=False,
+            )
+            # Store results with their request indices
+            all_nlls.extend(zip(batch_indices, batch_nlls))
+
+        # Reconstruct per-request loglikelihoods
+        loglikelihoods = []
+        current_idx = 0
+        for window_count in request_window_counts:
+            # Get all nlls for this request
+            request_nlls = all_nlls[current_idx : current_idx + window_count]
+            # Sum up the nlls for this request (discarding is_greedy)
+            request_total = sum(nll[0] for _, nll in request_nlls)
+            loglikelihoods.append(request_total)
+            current_idx += window_count
+
+            string = requests[len(loglikelihoods) - 1].args[0]
+            self.cache_hook.add_partial(
+                "loglikelihood_rolling", (string,), request_total
+            )
+
+        return loglikelihoods
 
     def _model_generate(
         self,
@@ -357,16 +412,23 @@ class DeepseekLM(TemplateLM):
             completions.append(completion)
             return completions
         else:
-            # For loglikelihood computation, return dummy outputs
-            # In a real implementation, this would compute actual logits
-            return [type('Output', (), {'outputs': [type('Output', (), {'logprobs': [0.0] * len(req)})]}) for req in requests]
+            temperature = 0.0
+            max_gen_toks = 1
+            completion_tokens, prompt_logprobs = self._generate(
+                requests,
+                max_gen_toks,
+                temperature,
+                return_logprobs=True
+            )
+            return completion_tokens, prompt_logprobs
     @torch.inference_mode()
     def _generate(
         self,
         prompt_tokens: List[List[int]],
         max_new_tokens: int,
         eos_id: int,
-        temperature: float = 1.0
+        temperature: float = 1.0,
+        return_logprobs: bool = False
     ) -> List[List[int]]:
         """
         Generates new tokens based on the given prompt tokens using the specified model.
@@ -390,8 +452,13 @@ class DeepseekLM(TemplateLM):
         prev_pos = 0
         finished = torch.tensor([False] * len(prompt_tokens), device="cuda")
         prompt_mask = tokens != -1
+        prompt_logprobs = None
         for cur_pos in range(min(prompt_lens), total_len):
-            logits = model.forward(tokens[:, prev_pos:cur_pos], prev_pos)
+            logits = model.forward(tokens[:, prev_pos:cur_pos], prev_pos, return_prompt_logits=prev_pos == 0 and return_logprobs)
+            if prev_pos == 0:
+                # temporary only support the logits of the prompt tokens
+                prompt_logprobs = logits
+            logits = logits[:, -1]
             if temperature > 0:
                 next_token = sample(logits, temperature)
             else:
@@ -408,10 +475,18 @@ class DeepseekLM(TemplateLM):
             if eos_id in toks:
                 toks = toks[:toks.index(eos_id)]
             completion_tokens.append(toks)
-        return completion_tokens
+        return completion_tokens, prompt_logprobs if return_logprobs else completion_tokens
     
     def _parse_logprobs(self, tokens, outputs, ctxlen):
         """Parse logprobs from model outputs for loglikelihood computation."""
         # This is a placeholder implementation
         # In a real implementation, this would extract actual logprobs from the model outputs
-        return (0.0, False)  # (logprob, is_greedy)
+        logprobs = outputs
+        logprobs = logprobs[ctxlen:]
+        tokens = tokens[ctxlen:]
+        max_tokens = logprobs.argmax(dim=-1).tolist()
+        is_greedy = max_tokens == tokens
+        indices = torch.tensor(tokens, device=logprobs.device).unsqueeze(1)
+        continuation_logprobs = logprobs.gather(dim=1, index=indices).squeeze(1)
+        continuation_logprobs = continuation_logprobs.sum().item()
+        return (continuation_logprobs, is_greedy)
