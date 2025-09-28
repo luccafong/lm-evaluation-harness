@@ -36,3 +36,9 @@ torchrun --nproc-per-node=8 --no-python lm_eval \
     --log_samples \
     --output_path /tmp/results
 ```
+
+With vLLM Serving:
+
+```bash
+lm_eval --model local-completions --model_args pretrained=/home/vllm-dsv32/DeepSeek-V3.2-Preview-Fix,base_url=http://127.0.0.1:8000/v1/completions,num_concurrent=200,max_retries=3,tokenized_requests=False,max_length=8192 --batch_size auto     --task gpqa_diamond_n_shot   --num_fewshot 4  --gen_kwargs "max_gen_toks=4096"
+```
